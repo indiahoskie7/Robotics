@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+import argparse
+import math
+import signal
+import sys
+import time
+
+try:
+    from mbot_bridge.robot import MBot
+except Exception as import_error:
+    print("Failed to import MBot from mbot_bridge. Is the Python package installed?", file=sys.stderr)
+    raise
+
+
+class SafeRobotController:
+    """Wraps MBot with safe stop behavior on signals/exceptions."""
+
+    def __init__(self) -> None:
+        self.robot = MBot()
+        self._stopped = False
+        signal.signal(signal.SIGINT, self._handle_signal)
+        signal.signal(signal.SIGTERM, self._handle_signal)
+
+    def _handle_signal(self, signum, frame) -> None:
+        # Ensure immediate safe stop on Ctrl+C or termination
+        self.stop()
+        sys.exit(1)
+
+    def drive(self, vx: float, vy: float, wz: float) -> None:
+        self.robot.drive(vx, vy, wz)
+
+    def stop(self) -> None:
+        if not self._stopped:
+            try:
+                self.robot.stop()
+            finally:
+                self._stopped = True
+
+
+def run_square(repetitions: int = 3) -> None:
+    controller = SafeRobotController()
+
+    # Motion parameters
+    forward_speed = 0.2            # meters/second
+    forward_time_sec = 2.0         # seconds per side
+    turn_speed = math.pi / 4.0     # radians/second
+    turn_angle = math.pi / 2.0     # 90 degrees
+    turn_time_sec = turn_angle / turn_speed
+
+    try:
+        for _ in range(repetitions):
+            for _ in range(4):
+                # Drive straight
+                controller.drive(forward_speed, 0.0, 0.0)
+                time.sleep(forward_time_sec)
+                controller.stop()
+                time.sleep(0.2)
+
+                # Rotate 90 degrees in place (CCW)
+                controller.drive(0.0, 0.0, turn_speed)
+                time.sleep(turn_time_sec)
+                controller.stop()
+                time.sleep(0.2)
+    finally:
+        controller.stop()
+
+
+def send_stop() -> None:
+    """Explicit stop command: connect and issue a stop immediately."""
+    controller = SafeRobotController()
+    controller.stop()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Drive square behavior for MBot with safe stop.")
+    subparsers = parser.add_subparsers(dest="command")
+
+    run_parser = subparsers.add_parser("run", help="Run the drive-square behavior")
+    run_parser.add_argument("-n", "--repetitions", type=int, default=3, help="Number of squares to drive (default: 3)")
+
+    subparsers.add_parser("stop", help="Send an immediate stop command")
+
+    # Default to run if no subcommand provided
+    parser.set_defaults(command="run")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.command == "stop":
+        send_stop()
+        return 0
+
+    repetitions = getattr(args, "repetitions", 3)
+    run_square(repetitions)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
