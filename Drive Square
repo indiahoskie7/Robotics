@@ -1,229 +1,38 @@
-import argparse, math, signal, sys, time
+#!/usr/bin/env python3
+import math
+import time
+from mbot_bridge.api import MBot
+
+# Initialize robot
+robot = MBot()
+
+# Square parameters
+forward_speed = 0.2        # m/s
+forward_time = 2.0         # seconds per side
+turn_speed = math.pi / 2   # rad/s (30 deg/sec)
+turn_time = math.pi / 2 / turn_speed  # time for 90 degree turn
 
 try:
-    from mbot_bridge.robot import MBot
-except Exception as import_error:
-    print("Failed to import MBot from mbot_bridge. Is the Python package installed?", file=sys.stderr)
-    raise
+    # Drive 1 square
+    for square in range(1):
+        print(f"Driving square {square + 1}/1")
+        
+        # 4 sides per square
+        for side in range(4):
+            # Move forward
+            robot.drive(forward_speed, 0, 0)
+            time.sleep(forward_time)
+            robot.stop()
+            time.sleep(0.1)
+            
+            # Turn (except after last side)
+            if side < 3:
+                robot.drive(0, 0, turn_speed)
+                time.sleep(turn_time)
+                robot.stop()
+                time.sleep(0.1)
+    
+    print("Done!")
 
-
-def wrap_angle(a):
-    # [-pi, pi)
-    a = (a + math.pi) % (2 * math.pi) - math.pi
-    return a
-
-def angle_diff(target, current):
-    return wrap_angle(target - current)
-
-
-class SafeRobotController:
-    """Wraps MBot with safe stop behavior on signals/exceptions and provides helpers."""
-    def __init__(self) -> None:
-        self.robot = MBot()
-        self._stopped = False
-        signal.signal(signal.SIGINT, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
-
-        # --- ADAPT THIS (detect IMU/odometry availability) ---
-        self._has_imu = hasattr(self.robot, "get_imu")
-        self._has_pose = hasattr(self.robot, "get_pose")
-        # ------------------------------------------------------
-
-    def _handle_signal(self, signum, frame) -> None:
-        self.stop()
-        sys.exit(1)
-
-    def drive(self, vx: float, vy: float, wz: float) -> None:
-        self.robot.drive(vx, vy, wz)
-
-    def stop(self) -> None:
-        if not self._stopped:
-            try:
-                self.robot.stop()
-            finally:
-                self._stopped = True
-
-    # --------- Sensing helpers (ADAPT NAMES IF NEEDED) ----------
-    def get_yaw(self):
-        """Return yaw (rad) if IMU available, else None."""
-        if not self._has_imu:
-            return None
-        try:
-            imu = self.robot.get_imu()  # ADAPT THIS if your API differs
-            # common keys: 'yaw' in radians; if degrees, convert
-            yaw = imu.get("yaw", None)
-            if yaw is None:
-                return None
-            # If your device returns degrees, uncomment:
-            # yaw = math.radians(yaw)
-            return wrap_angle(float(yaw))
-        except Exception:
-            return None
-
-    def get_pose(self):
-        """Return (x,y,theta) in meters/radians if available, else None."""
-        if not self._has_pose:
-            return None
-        try:
-            pose = self.robot.get_pose()  # ADAPT THIS if your API differs
-            x = float(pose.get("x", 0.0))
-            y = float(pose.get("y", 0.0))
-            th = float(pose.get("theta", 0.0))
-            return (x, y, wrap_angle(th))
-        except Exception:
-            return None
-    # ------------------------------------------------------------
-
-
-def ramped_command(controller, vx_target, wz_target, ramp_time=0.3, hz=50):
-    """Smoothly ramp to a command to reduce skid."""
-    steps = max(1, int(ramp_time * hz))
-    for i in range(1, steps + 1):
-        a = i / steps
-        controller.drive(vx_target * a, 0.0, wz_target * a)
-        time.sleep(1.0 / hz)
-
-
-def rotate_exact(controller: SafeRobotController, delta_rad: float,
-                 max_wz=1.2, kp=2.0, min_wz=0.25, timeout=5.0, hz=50):
-    """
-    Closed-loop rotate by delta_rad using IMU yaw if available.
-    Falls back to time-based if no IMU.
-    """
-    yaw0 = controller.get_yaw()
-    if yaw0 is None:
-        # fallback: time-based with small control steps
-        wz = max(min(abs(delta_rad) / 1.2, max_wz), 0.6)  # rough guess
-        wz *= 1.0 if delta_rad >= 0 else -1.0
-        duration = abs(delta_rad / (wz if wz != 0 else 1e-6))
-        ramped_command(controller, 0.0, wz, ramp_time=0.15, hz=hz)
-        t0 = time.time()
-        while time.time() - t0 < duration:
-            # keep sending to avoid watchdog timeouts
-            controller.drive(0.0, 0.0, wz)
-            time.sleep(1.0 / hz)
-        controller.stop()
-        time.sleep(0.1)
-        return
-
-    # closed-loop using yaw
-    target = wrap_angle(yaw0 + delta_rad)
-    t0 = time.time()
-    while True:
-        yaw = controller.get_yaw()
-        if yaw is None:
-            break  # sensor dropped; bail to stop
-        err = angle_diff(target, yaw)
-        if abs(err) < math.radians(2.0):  # within ~2°
-            break
-        wz_cmd = kp * err
-        # clamp and deadband
-        mag = max(min(abs(wz_cmd), max_wz), min_wz)
-        wz_cmd = math.copysign(mag, wz_cmd)
-        controller.drive(0.0, 0.0, wz_cmd)
-        if time.time() - t0 > timeout:
-            break
-        time.sleep(1.0 / hz)
-    controller.stop()
-    time.sleep(0.1)
-
-
-def drive_straight(controller: SafeRobotController, distance_m: float,
-                   vx=0.20, kp_theta=2.0, hz=50, timeout=None):
-    """
-    Drive straight for a given distance.
-    If pose available, use it; otherwise use time *and* try to hold heading with IMU.
-    """
-    pose0 = controller.get_pose()
-    yaw0 = controller.get_yaw()
-    t0 = time.time()
-    if timeout is None:
-        timeout = abs(distance_m) / max(vx, 0.05) * 2.0 + 2.0  # generous cap
-
-    # Ramp up
-    ramped_command(controller, math.copysign(vx, distance_m), 0.0, ramp_time=0.2, hz=hz)
-
-    while True:
-        if pose0 is not None:
-            pose = controller.get_pose()
-            if pose is None:
-                break
-            x, y, th = pose
-            x0, y0, _ = pose0
-            traveled = math.hypot(x - x0, y - y0)
-            if traveled >= abs(distance_m) - 0.005:
-                break
-            # heading correction if IMU or theta available
-            heading_err = 0.0
-            if yaw0 is not None:
-                yaw = controller.get_yaw()
-                if yaw is not None:
-                    heading_err = angle_diff(yaw0, yaw)  # keep original heading
-            else:
-                heading_err = angle_diff(0.0, 0.0)  # no correction
-            wz_cmd = kp_theta * heading_err
-            controller.drive(math.copysign(vx, distance_m), 0.0, wz_cmd)
-        else:
-            # time-based fallback with heading hold if IMU exists
-            # estimate needed time:
-            est_time = abs(distance_m) / max(vx, 1e-3)
-            if time.time() - t0 >= est_time:
-                break
-            heading_err = 0.0
-            if yaw0 is not None:
-                yaw = controller.get_yaw()
-                if yaw is not None:
-                    heading_err = angle_diff(yaw0, yaw)
-            wz_cmd = kp_theta * heading_err
-            controller.drive(math.copysign(vx, distance_m), 0.0, wz_cmd)
-
-        if time.time() - t0 > timeout:
-            break
-        time.sleep(1.0 / hz)
-
-    controller.stop()
-    time.sleep(0.1)
-
-
-def run_square(repetitions: int = 3, side_m: float = 0.4) -> None:
-    controller = SafeRobotController()
-    try:
-        for _ in range(repetitions):
-            for _ in range(4):
-                drive_straight(controller, distance_m=side_m, vx=0.20)
-                # +90° CCW
-                rotate_exact(controller, delta_rad=math.pi / 2.0, max_wz=1.0)
-    finally:
-        controller.stop()
-
-
-def send_stop() -> None:
-    controller = SafeRobotController()
-    controller.stop()
-
-
-def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Drive an accurate square with safe stop.")
-    subparsers = parser.add_subparsers(dest="command")
-
-    run_parser = subparsers.add_parser("run", help="Run the square behavior")
-    run_parser.add_argument("-n", "--repetitions", type=int, default=3, help="Number of squares (default: 3)")
-    run_parser.add_argument("-s", "--side", type=float, default=0.4, help="Square side length in meters (default: 0.4)")
-
-    subparsers.add_parser("stop", help="Send an immediate stop command")
-
-    parser.set_defaults(command="run")
-    return parser.parse_args(argv)
-
-
-def main(argv):
-    args = parse_args(argv)
-    if args.command == "stop":
-        send_stop()
-        return 0
-    run_square(args.repetitions, args.side)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+except:
+    robot.stop()
